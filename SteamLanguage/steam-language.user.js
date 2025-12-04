@@ -130,14 +130,14 @@
     if (supportChinese === false) {
         g.parentElement.style.backgroundColor = 'rgba(255, 0, 0, 0.2)';
     } else {
-        g.parentElement.style.display = 'none';
+        //g.parentElement.style.display = 'none';
     }
   }
 
   function removeLangInfo(g) {
     if (!g) return;
     g.parentElement.style.backgroundColor = 'rgba(64, 81, 99, 0.9)';
-    g.parentElement.style.display = 'flex';
+    //g.parentElement.style.display = 'flex';
   }
 
   function waitForElement(selector, timeout = 15000) {
