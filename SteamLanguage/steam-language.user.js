@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Steam Wishlist Language Highlighter
-// @version      2.0
+// @version      2.1
 // @description  Highlight Steam wishlist games if they do not support Chinese
 // @author       deXaint
 // @match        https://store.steampowered.com/wishlist/*
@@ -28,6 +28,8 @@
   const MAX_FALLBACK_REQUESTS = 30;
   const REQUEST_INTERVAL = 5000;
   const BATCH_SIZE = 25;
+  const BATCH_COLLECTION_DELAY = 1000;
+  const MAX_QUEUE_WAIT = 10000;
   const CHINESE_LANGUAGES = [6, 7]; // Simplified and Traditional Chinese
   const API_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/';
   const HIGHLIGHT_CLASS = 'wishlist-language-no-chinese';
@@ -39,6 +41,10 @@
   let wakeAt = 0;
   let generation = 0;
   const pending = new Set();
+  let firstQueuedAt = null;
+  let lastQueuedAt = 0;
+  let lastScrollAt = 0;
+  let batchTimer = null;
   const inFlight = new Set();
   const visibleGames = new Set();
   const observedGames = new Set();
@@ -94,7 +100,7 @@
         }
       });
       updateProgress();
-      void processQueue();
+      scheduleBatch();
     }, { rootMargin: '400px 0px' });
 
     // Observe immediately, including when Steam has not loaded the first row yet.
@@ -105,6 +111,11 @@
       attributes: true,
       attributeFilter: ['href']
     });
+    // Scrolling postpones a partial batch, but never beyond MAX_QUEUE_WAIT.
+    window.addEventListener('scroll', () => {
+      lastScrollAt = Date.now();
+      scheduleBatch();
+    }, { passive: true, capture: true });
     filterWishlistList();
   }
 
@@ -143,13 +154,14 @@
           observedGames.add(game);
           visibilityObserver.observe(game);
         }
-        if (visibleGames.has(game)) queueGame(game);
+        // Prefetch every row Steam has already rendered, not just nearby rows.
+        queueGame(game);
       });
     } finally {
       triggerLimit = false;
     }
     updateProgress();
-    void processQueue();
+    scheduleBatch();
   }
 
   function queueGame(game, force = false) {
@@ -159,7 +171,11 @@
     const now = Date.now();
     if (force || (!(cached?.retryAt > now) &&
         !(cached?.checkedAt && now - cached.checkedAt < CACHE_TTL))) {
-      pending.add(appId);
+      if (!pending.has(appId)) {
+        if (!pending.size) firstQueuedAt = now;
+        pending.add(appId);
+        lastQueuedAt = now;
+      }
     } else if (cached?.retryAt > now &&
         !(cached?.checkedAt && now - cached.checkedAt < CACHE_TTL)) {
       scheduleQueue(cached.retryAt - now);
@@ -182,33 +198,54 @@
     }, Math.max(0, Math.min(delay, 2147483647)));
   }
 
+  // Keep discovered IDs queued even when Steam recycles their DOM rows.
+  // A full batch is ready immediately; partial batches wait for scroll/row activity
+  // to settle, with a bounded wait. Rate limiting always takes precedence.
+  function batchDelay() {
+    if (!pending.size || pending.size >= BATCH_SIZE) return 0;
+    const now = Date.now();
+    return Math.max(0, Math.min(
+      Math.max(lastQueuedAt, lastScrollAt) + BATCH_COLLECTION_DELAY,
+      (firstQueuedAt ?? now) + MAX_QUEUE_WAIT
+    ) - now);
+  }
+
+  function scheduleBatch() {
+    if (batchTimer !== null) {
+      clearTimeout(batchTimer);
+      batchTimer = null;
+    }
+    if (processing || !pending.size) return;
+    const now = Date.now();
+    const delay = Math.max(batchDelay(),
+      GM_getValue(COOLDOWN_KEY, 0) - now,
+      GM_getValue(LAST_REQUEST_KEY, 0) + REQUEST_INTERVAL - now);
+    batchTimer = setTimeout(() => {
+      batchTimer = null;
+      // Re-evaluate because the queue or another tab's cooldown may have changed.
+      if (batchDelay() > 0 || GM_getValue(COOLDOWN_KEY, 0) > Date.now() ||
+          GM_getValue(LAST_REQUEST_KEY, 0) + REQUEST_INTERVAL > Date.now()) {
+        scheduleBatch();
+      } else {
+        void processQueue();
+      }
+    }, Math.min(delay, 2147483647));
+  }
+
   async function processQueue() {
     if (processing || !pending.size) return;
 
     processing = true;
     try {
-      // Coalesce rows delivered by successive intersection callbacks.
-      await sleep(150);
       while (pending.size) {
-        const cooldown = GM_getValue(COOLDOWN_KEY, 0) - Date.now();
-        if (cooldown > 0) {
-          scheduleQueue(cooldown);
-          break;
-        }
-
-        const wait = GM_getValue(LAST_REQUEST_KEY, 0) + REQUEST_INTERVAL - Date.now();
-        if (wait > 0) await sleep(wait);
-        if (GM_getValue(COOLDOWN_KEY, 0) > Date.now()) continue;
-
-        // Drop queued rows no longer near the viewport before sending a request.
-        const visibleIds = new Set([...visibleGames].filter(g => g.isConnected).map(getAppId));
-        for (const id of pending) {
-          if (!visibleIds.has(id)) pending.delete(id);
-        }
-        if (!pending.size) break;
+        const now = Date.now();
+        // Re-evaluate before each batch, including after a slow fallback request.
+        if (batchDelay() > 0 || GM_getValue(COOLDOWN_KEY, 0) > now ||
+            GM_getValue(LAST_REQUEST_KEY, 0) + REQUEST_INTERVAL > now) break;
 
         const batch = [...pending].slice(0, BATCH_SIZE);
         batch.forEach(id => { pending.delete(id); inFlight.add(id); });
+        if (!pending.size) firstQueuedAt = null;
         updateProgress();
         const currentGeneration = generation;
         const resolved = new Set();
@@ -257,6 +294,7 @@
     } finally {
       processing = false;
       updateProgress();
+      scheduleBatch();
     }
   }
 
@@ -630,13 +668,14 @@
     fallbackRequests = 0;
     batchUnavailable = false;
     for (const game of visibleGames) queueGame(game, true);
-    void processQueue();
+    scheduleBatch();
   }
 
   function clearLanguageCache() {
     if (!confirm('Clear cached language data and check visible games again?')) return;
     generation++; // Ignore results from a request started before clearing the cache.
     pending.clear();
+    firstQueuedAt = null;
     languagesMap = {};
     GM_setValue(CACHE_KEY, {});
     filterWishlistList();
@@ -678,8 +717,8 @@
     const ids = [...new Set([...visibleGames].filter(game => game.isConnected).map(getAppId).filter(Boolean))];
     const known = ids.filter(id => typeof languagesMap[id]?.supportChinese === 'boolean');
     const noChinese = known.filter(id => languagesMap[id].supportChinese === false).length;
-    const queued = ids.filter(id => pending.has(id)).length;
-    const active = ids.filter(id => inFlight.has(id) && !known.includes(id)).length;
+    const queued = pending.size;
+    const active = [...inFlight].filter(id => typeof languagesMap[id]?.supportChinese !== 'boolean').length;
     const cooldown = Math.max(0, Math.ceil((GM_getValue(COOLDOWN_KEY, 0) - Date.now()) / 1000));
     const remaining = ids.length - known.length;
     const bar = progressPanel.querySelector('progress');
@@ -690,8 +729,10 @@
     let status;
     if (cooldown) {
       status = `Cooldown: ${Math.floor(cooldown / 60)}m ${cooldown % 60}s`;
-    } else if (processing || queued || active) {
+    } else if (processing || active) {
       status = `${batchUnavailable ? 'Single-app' : 'Checking'} · ${queued} queued · ${active} unresolved in flight`;
+    } else if (queued) {
+      status = `Collecting batch · ${queued} queued`;
     } else if (!ids.length) {
       status = 'Waiting for games...';
     } else if (!remaining) {
